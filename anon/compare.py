@@ -107,9 +107,17 @@ def compare(wav_in: np.ndarray, wav_out: np.ndarray, encoder: SpeakerEncoder,
     contour = {"voicing_agreement": float(np.mean(np.isfinite(f_in) == np.isfinite(f_out)))}
     if both.sum() > 3:
         a, b = f_in[both], f_out[both]
+        shift = float(np.median(b - a))  # décalage trame à trame
+        # erreurs d'octave de Praat (d'un côté ou de l'autre) : trames à plus d'une demi-octave
+        # de l'entrée décalée. Quelques-unes suffisent à effondrer une corrélation de Pearson :
+        # on les exclut de la forme du contour et on rapporte leur part à part.
+        ok = np.abs(np.log2(np.maximum(b, 1e-3) / np.maximum(a + shift, 1e-3))) <= 0.5
+        if ok.sum() > 3:
+            a, b = a[ok], b[ok]
+        contour["f0_octave_error_ratio"] = float(1 - ok.mean())
         contour["f0_corr"] = float(np.corrcoef(a, b)[0, 1])
         contour["f0_shape_rmse_hz"] = float(np.sqrt(np.mean(((a - a.mean()) - (b - b.mean())) ** 2)))
-        contour["f0_shift_measured_hz"] = float(np.median(b - a))  # décalage trame à trame
+        contour["f0_shift_measured_hz"] = shift
     else:
         contour["f0_shift_measured_hz"] = s_out["f0_mean_hz"] - s_in["f0_mean_hz"]
 
@@ -157,7 +165,8 @@ def compare(wav_in: np.ndarray, wav_out: np.ndarray, encoder: SpeakerEncoder,
     chk("R1 Durée totale des pauses", f"{dp:+.3f} s", "abs(Δ) ≤ 10 % ou ≤ 0,1 s",
         abs(dp) <= max(0.1, 0.1 * s_in["pause_total_s"]))
     if "f0_corr" in contour:
-        chk("R2 Forme du contour F0", round(contour["f0_corr"], 3), f"corrélation ≥ {th['f0_corr_min']}",
+        chk("R2 Forme du contour F0", f"{contour['f0_corr']:.3f} ({contour['f0_octave_error_ratio']:.1%} "
+            f"de trames en erreur d'octave exclues)", f"corrélation ≥ {th['f0_corr_min']}",
             contour["f0_corr"] >= th["f0_corr_min"])
     rr = (s_out["f0_range_hz"] - s_in["f0_range_hz"]) / max(1e-6, s_in["f0_range_hz"])
     chk("R2 Pitch range (P95−P5)", f"{s_in['f0_range_hz']:.1f} → {s_out['f0_range_hz']:.1f} Hz ({rr:+.0%})",
@@ -172,10 +181,10 @@ def compare(wav_in: np.ndarray, wav_out: np.ndarray, encoder: SpeakerEncoder,
     chk("R3 Énergie RMS (parole)", f"{de:+.2f} dB", f"abs(Δ) ≤ {th['rms_tol_db']} dB", abs(de) <= th["rms_tol_db"])
     ds = energy["silence_rms_out_db"] - energy["silence_rms_in_db"]
     if np.isfinite(ds):
-        chk("R4 Aucun bruit ajouté dans les silences", f"{ds:+.2f} dB", f"≤ +{th['silence_margin_db']} dB",
-            ds <= th["silence_margin_db"])
+        chk("R4 Silences au même niveau", f"{ds:+.2f} dB", f"abs(Δ) ≤ {th['silence_margin_db']} dB",
+            abs(ds) <= th["silence_margin_db"])
     else:
-        chk("R4 Aucun bruit ajouté dans les silences", "pas de silence dans l'entrée", "non applicable", True)
+        chk("R4 Silences au même niveau", "pas de silence dans l'entrée", "non applicable", True)
     if intel:
         chk("R5 Intelligibilité (WER sortie vs entrée)", f"{intel['wer_out_vs_in']:.1%}",
             f"≤ {th['wer_max']:.0%}", intel["wer_out_vs_in"] <= th["wer_max"])

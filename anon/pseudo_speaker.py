@@ -34,17 +34,39 @@ def estimate_gender(f0_mean: float) -> str:
     return "F" if f0_mean >= GENDER_F0_THRESHOLD else "M"
 
 
-def list_speakers(pool_dir: str) -> dict[str, list[Path]]:
+def _as_list(pool_dirs) -> list[str]:
+    return [pool_dirs] if isinstance(pool_dirs, (str, Path)) else list(pool_dirs)
+
+
+def list_speakers(pool_dirs) -> dict[str, list[Path]]:
     """Un sous-dossier de premier niveau = un locuteur (compatible LibriSpeech :
-    pool/<speaker>/<chapter>/*.flac, mais aussi pool/<speaker>/*.wav)."""
-    if not Path(pool_dir).is_dir():
-        raise FileNotFoundError(f"Dossier du pool introuvable : {Path(pool_dir).resolve()}")
-    out = {}
-    for d in sorted(Path(pool_dir).iterdir()):
-        if d.is_dir():
-            files = sorted(p for p in d.rglob("*") if p.suffix.lower() in AUDIO_EXT)
-            if files:
-                out[d.name] = files
+    pool/<speaker>/<chapter>/*.flac, mais aussi pool/<speaker>/*.wav).
+    `pool_dirs` : un dossier ou une liste de dossiers (ex. dev-clean + test-clean) ;
+    un même nom de locuteur dans deux dossiers réunit ses fichiers."""
+    out: dict[str, list[Path]] = {}
+    for pool_dir in _as_list(pool_dirs):
+        if not Path(pool_dir).is_dir():
+            raise FileNotFoundError(f"Dossier du pool introuvable : {Path(pool_dir).resolve()}")
+        for d in sorted(Path(pool_dir).iterdir()):
+            if d.is_dir():
+                files = sorted(p for p in d.rglob("*") if p.suffix.lower() in AUDIO_EXT)
+                if files:
+                    out.setdefault(d.name, []).extend(files)
+    return out
+
+
+def read_genders(pool_dirs) -> dict[str, str]:
+    """Genre déclaré des locuteurs, lu dans SPEAKERS.TXT (LibriSpeech) s'il se trouve
+    dans un dossier du pool ou son parent. Plus fiable que l'estimation par la F0."""
+    out: dict[str, str] = {}
+    for pool_dir in _as_list(pool_dirs):
+        for cand in (Path(pool_dir) / "SPEAKERS.TXT", Path(pool_dir).parent / "SPEAKERS.TXT"):
+            if cand.is_file():
+                for line in cand.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    parts = [x.strip() for x in line.split("|")]
+                    if not line.startswith(";") and len(parts) >= 2 and parts[1] in ("F", "M"):
+                        out[parts[0]] = parts[1]
+                break
     return out
 
 
@@ -64,16 +86,21 @@ def trim_silences(wav: np.ndarray) -> np.ndarray | None:
     return w if len(w) >= SR // 2 else None
 
 
-def pool_is_complete(pool_dir: str, cache_dir: str, max_speakers: int | None = None) -> bool:
-    """Vrai si toutes les voix du dossier sont déjà dans le cache."""
+def pool_is_complete(pool_dirs, cache_dir: str, max_speakers: int | None = None) -> bool:
+    """Vrai si toutes les voix des dossiers sont déjà dans le cache, avec leur genre déclaré."""
     idx = Path(cache_dir) / "index.json"
     if not idx.exists():
         return False
-    voulus = list(list_speakers(pool_dir))[:max_speakers] if max_speakers else list(list_speakers(pool_dir))
-    return set(voulus) <= set(json.loads(idx.read_text()))
+    voulus = list(list_speakers(pool_dirs))
+    voulus = voulus[:max_speakers] if max_speakers else voulus
+    index = json.loads(idx.read_text())
+    if not set(voulus) <= set(index):
+        return False
+    genres = read_genders(pool_dirs)  # cache construit avant la lecture de SPEAKERS.TXT ?
+    return all(index[s].get("gender") == genres[s] for s in voulus if s in genres and "emb" in index[s])
 
 
-def build_pool(pool_dir: str, cache_dir: str, encoder: SpeakerEncoder, knnvc,
+def build_pool(pool_dirs, cache_dir: str, encoder: SpeakerEncoder, knnvc,
                max_seconds: float = 300.0, max_speakers: int | None = None, log=print) -> None:
     """Pré-calcule, pour chaque locuteur du pool : embedding ECAPA, F0 moyenne,
     genre estimé et trames WavLM (matching set kNN-VC).
@@ -82,16 +109,22 @@ def build_pool(pool_dir: str, cache_dir: str, encoder: SpeakerEncoder, knnvc,
     cache n'est pas recalculée. Si le calcul s'interrompt, relancez simplement."""
     cache = Path(cache_dir)
     (cache / "feats").mkdir(parents=True, exist_ok=True)
-    speakers = list_speakers(pool_dir)
+    speakers = list_speakers(pool_dirs)
     if not speakers:
-        raise ValueError(f"Aucun sous-dossier de locuteur avec de l'audio dans {pool_dir}")
+        raise ValueError(f"Aucun sous-dossier de locuteur avec de l'audio dans {pool_dirs}")
+    genres = read_genders(pool_dirs)
     if max_speakers:
         speakers = dict(list(speakers.items())[:max_speakers])
     idx_path = cache / "index.json"
     index = json.loads(idx_path.read_text()) if idx_path.exists() else {}
     for i, (spk, files) in enumerate(speakers.items(), 1):
         if spk in index and ("ignored" in index[spk] or (cache / "feats" / f"{spk}.pt").exists()):
-            log(f"  [{i:3d}/{len(speakers)}] {spk:>12} : déjà traité")
+            if spk in genres and "emb" in index[spk] and index[spk].get("gender") != genres[spk]:
+                index[spk].update(gender=genres[spk], gender_source="SPEAKERS.TXT")  # corrige le genre estimé
+                idx_path.write_text(json.dumps(index, indent=1))
+                log(f"  [{i:3d}/{len(speakers)}] {spk:>12} : déjà traité, genre corrigé -> {genres[spk]}")
+            else:
+                log(f"  [{i:3d}/{len(speakers)}] {spk:>12} : déjà traité")
             continue
         wavs, total, ignores = [], 0.0, 0
         for f in files:
@@ -113,7 +146,8 @@ def build_pool(pool_dir: str, cache_dir: str, encoder: SpeakerEncoder, knnvc,
         # silences déjà retirés par trim_silences -> on désactive la VAD interne de kNN-VC
         feats = knnvc.get_matching_set([torch.from_numpy(w)[None] for w in wavs], vad_trigger_level=0)
         torch.save(feats.half(), cache / "feats" / f"{spk}.pt")
-        index[spk] = {"emb": emb.tolist(), "f0_mean": f0, "gender": estimate_gender(f0),
+        index[spk] = {"emb": emb.tolist(), "f0_mean": f0, "gender": genres.get(spk, estimate_gender(f0)),
+                      "gender_source": "SPEAKERS.TXT" if spk in genres else "F0",
                       "seconds": round(total, 1), "n_files": len(wavs)}
         idx_path.write_text(json.dumps(index, indent=1))  # sauvegarde après chaque voix
         note = f", {ignores} fichier(s) ignoré(s)" if ignores else ""

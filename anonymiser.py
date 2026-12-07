@@ -29,7 +29,7 @@ import torch
 
 from anon.audio import load_audio, save_audio
 from anon.compare import compare, load_whisper
-from anon.convert import Anonymizer
+from anon.convert import MIN_F0_SHIFT, Anonymizer
 from anon.knnvc import load_knnvc
 from anon.prosody import f0_contour
 from anon.pseudo_speaker import AUDIO_EXT, build_pool, pool_is_complete
@@ -37,6 +37,8 @@ from anon.report import write_index, write_report
 from anon.speaker import SpeakerEncoder, l2norm
 
 ROOT = Path(__file__).resolve().parent
+LIBRISPEECH = ROOT.parent / "librispeech" / "LibriSpeech"
+POOL_SUBSETS = ["dev-clean", "test-clean"]  # ceux qui sont présents sont utilisés
 
 
 def main() -> None:
@@ -46,16 +48,23 @@ def main() -> None:
     ap.add_argument("--patient-id", default=None, help="identifiant du patient (défaut : nom du fichier/dossier)")
     ap.add_argument("--whisper", default=None, help="modèle Whisper pour l'intelligibilité : tiny, base, small…")
     ap.add_argument("--cache", default=str(ROOT / "cache" / "pool"), help="pool pré-calculé")
-    ap.add_argument("--pool-dir", default=str(ROOT.parent / "librispeech" / "LibriSpeech" / "dev-clean"),
-                    help="voix du pool (un sous-dossier par locuteur)")
+    ap.add_argument("--pool-dir", nargs="+", default=None,
+                    help="dossier(s) du pool, un sous-dossier par locuteur "
+                         f"(défaut : {', '.join(POOL_SUBSETS)} présents dans {LIBRISPEECH})")
     ap.add_argument("--f0-mode", choices=["transfer", "knn"], default="transfer",
                     help="transfer = intonation du patient réimposée (R2) ; knn = sans R2")
     ap.add_argument("--no-rules", action="store_true", help="désactive R3 et R4 (pour comparer)")
     ap.add_argument("--gender", choices=["same", "any"], default="same")
     ap.add_argument("--n-farthest", type=int, default=10)
     ap.add_argument("--n-select", type=int, default=5)
-    ap.add_argument("--topk", type=int, default=4)
+    ap.add_argument("--topk", type=int, default=8)
+    ap.add_argument("--min-f0-shift", type=float, default=MIN_F0_SHIFT,
+                    help="décalage de F0 minimal en Hz (0 = décalage naturel du pseudo-locuteur)")
     a = ap.parse_args()
+    if a.pool_dir is None:
+        a.pool_dir = [str(LIBRISPEECH / d) for d in POOL_SUBSETS if (LIBRISPEECH / d).is_dir()]
+        if not a.pool_dir:
+            raise SystemExit(f"Aucun pool de voix dans {LIBRISPEECH} : voir le README (LibriSpeech dev-clean)")
 
     src = Path(a.voix)
     if not src.exists():
@@ -73,7 +82,7 @@ def main() -> None:
     enc = SpeakerEncoder(device=device)
     kv = load_knnvc(device)
     if not pool_is_complete(a.pool_dir, a.cache):
-        print(f"Pré-calcul du pool de voix depuis {a.pool_dir} (une seule fois)...")
+        print(f"Pré-calcul du pool de voix depuis {', '.join(a.pool_dir)} (une seule fois)...")
         build_pool(a.pool_dir, a.cache, enc, kv)
     an = Anonymizer(a.cache, device=device, encoder=enc, knnvc=kv)
     wm = load_whisper(a.whisper)
@@ -90,7 +99,8 @@ def main() -> None:
     for i, (f, w) in enumerate(zip(files, wavs)):
         out, info, ps = an.anonymize(w, patient_id=pid, patient_emb=emb, patient_f0=f0_patient,
                                      f0_mode=a.f0_mode, topk=a.topk, n_farthest=a.n_farthest,
-                                     n_select=a.n_select, gender=a.gender, apply_rules=not a.no_rules)
+                                     n_select=a.n_select, gender=a.gender, apply_rules=not a.no_rules,
+                                     min_f0_shift=a.min_f0_shift)
         dst = out_dir / "audio" / f"{f.stem}_anon.wav"
         save_audio(str(dst), out)
         info["input"], info["output"] = str(f), str(dst)

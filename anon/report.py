@@ -31,7 +31,8 @@ EXPLAIN_CHECK = {
                             "(recouvrement d'au moins 50 %). Les pauses sont un marqueur clé d'Alzheimer.",
     "R1 Durée totale des pauses": "Écart entre la durée cumulée des pauses avant et après.",
     "R2 Forme du contour F0": "Corrélation entre les courbes de hauteur de voix (intonation) de l'entrée et "
-                              "de la sortie. Proche de 1 : l'intonation du patient est conservée.",
+                              "de la sortie. Proche de 1 : l'intonation du patient est conservée. Les trames où "
+                              "Praat se trompe d'octave (écart > ½ octave) sont exclues et comptées à part.",
     "R2 Pitch range (P95−P5)": "Étendue de la hauteur de voix (entre les percentiles 5 et 95, robuste aux "
                                "erreurs de mesure). Seule la moyenne doit changer, pas l'étendue.",
     "R2 Décalage de F0 obtenu": "Décalage de hauteur mesuré trame par trame, comparé au décalage visé "
@@ -40,8 +41,9 @@ EXPLAIN_CHECK = {
                              "absente » (voyelles contre consonnes sourdes et silences).",
     "R3 Énergie RMS (parole)": "Écart de volume moyen sur les zones de parole. La sortie est ramenée au "
                                "niveau de l'original.",
-    "R4 Aucun bruit ajouté dans les silences": "Écart d'énergie dans les silences de l'original. Positif = "
-                                               "du bruit a été ajouté, ce qui masquerait les pauses.",
+    "R4 Silences au même niveau": "Écart d'énergie dans les silences de l'original. Positif = du bruit a été "
+                                  "ajouté (pauses masquées) ; négatif = silences plus propres que l'original "
+                                  "(pauses mesurées plus longues).",
     "R5 Intelligibilité (WER sortie vs entrée)": "Taux de mots différents entre la transcription automatique "
                                                  "(Whisper) de l'entrée et celle de la sortie. Bas = mêmes mots.",
 }
@@ -82,7 +84,7 @@ EXPLAIN_FIGURE = [
                       "de Δ Hz), rose = sortie. Le rose doit suivre le gris : même intonation, autre hauteur "
                       "moyenne. Des points bleus isolés très hauts sont des erreurs de mesure de Praat."),
     ("Énergie RMS", "le volume toutes les 20 ms. Les deux courbes doivent avoir la même forme et le même "
-                    "niveau, et la courbe rose ne doit pas remonter dans les zones jaunes."),
+                    "niveau, y compris dans les zones jaunes (ni au-dessus, ni en dessous)."),
 ]
 
 CSS = """
@@ -147,7 +149,10 @@ def build_html(res: dict, info: dict | None, name: str, png_path: Path, report_d
               f"du pool, choisies parmi les plus éloignées du patient ({info['candidates_considered']} candidat(s) "
               f"du même genre)</td></tr>",
               f"<tr><th>F0 moyenne</th><td>patient {info['patient_f0_mean_hz']} Hz → pseudo-locuteur "
-              f"{info['pseudo_f0_mean_hz']} Hz, soit un décalage Δ = {info['f0_shift_hz']:+} Hz</td></tr>",
+              f"{info['pseudo_f0_mean_hz']} Hz, soit un décalage Δ = {info['f0_shift_hz']:+} Hz"
+              + (f" (écart naturel {info['f0_shift_natural_hz']:+} Hz porté au minimum de ±{info['min_f0_shift_hz']:g} Hz)"
+                 if 'f0_shift_natural_hz' in info and info['f0_shift_natural_hz'] != info['f0_shift_hz'] else "")
+              + "</td></tr>",
               f"<tr><th>Règles</th><td>R2 (intonation du patient réimposée) : "
               f"{'oui' if info.get('f0_mode') == 'transfer' else 'non'} — R3/R4 (volume, silences) : "
               f"{'oui' if info.get('rules_applied', True) else 'non'}</td></tr>",
@@ -168,7 +173,7 @@ def build_html(res: dict, info: dict | None, name: str, png_path: Path, report_d
     # vérifications
     L += ["<h2>2. Vérification des règles de protection</h2>",
           "<p>R1 débit et pauses · R2 intonation (seule la moyenne de F0 change) · R3 volume · "
-          "R4 aucun bruit dans les silences · R5 intelligibilité.</p>",
+          "R4 silences au même niveau · R5 intelligibilité.</p>",
           "<table><tr><th></th><th>Vérification</th><th>Résultat</th><th>Critère</th><th>Ce que ça mesure</th></tr>"]
     for c in checks:
         mark = "<span class='ok'>✓</span>" if c["ok"] else "<span class='ko'>✗</span>"

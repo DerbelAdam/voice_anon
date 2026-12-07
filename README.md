@@ -52,7 +52,9 @@ métrique étant expliquée.
 | `--no-rules` | — | désactive R3 et R4 (pour l'étude d'ablation) |
 | `--gender any` | `same` | autorise un pseudo-locuteur de l'autre genre (déconseillé : grand décalage de F0) |
 | `--n-farthest`, `--n-select` | 10, 5 | on garde les 10 voix les plus éloignées puis on en tire 5 |
-| `--topk` | 4 | nombre de voisins moyennés par kNN-VC pour chaque trame |
+| `--topk` | 8 | nombre de voisins moyennés par kNN-VC pour chaque trame (4 → 8 : identité un peu plus effacée, intelligibilité égale ou meilleure ; 16 dégrade la parole bruitée) |
+| `--min-f0-shift` | 25 | décalage de F0 minimal en Hz : si le pseudo-locuteur a presque la même hauteur moyenne que le patient, on l'éloigne quand même (0 = décalage naturel) |
+| `--pool-dir` | `dev-clean` et `test-clean` présents | un ou plusieurs dossiers de voix (un sous-dossier par locuteur) |
 | `--patient-id` | nom du fichier/dossier | graine : un même patient reçoit toujours le même pseudo-locuteur |
 
 Pour `comparer.py` : `--whisper` (comme ci-dessus) et `--out-dir` (défaut : `results\comparaisons`).
@@ -67,10 +69,11 @@ pip install -r requirements.txt
 python setup_models.py all          # ECAPA (66 Mo), kNN-VC (1,3 Go)
 ```
 
-Le pool de voix **LibriSpeech dev-clean** (≈ 340 Mo) n'est pas téléchargé par `setup_models.py` :
-le récupérer à la main sur https://www.openslr.org/12 (`dev-clean.tar.gz`) et l'extraire dans
-`..\librispeech\` (voir l'organisation ci-dessous). Ce dossier est obligatoire, même si
-`cache\pool\` existe déjà.
+Le pool de voix **LibriSpeech dev-clean + test-clean** (≈ 340 Mo chacun, 40 + 40 locuteurs) n'est pas
+téléchargé par `setup_models.py` : les récupérer à la main sur https://www.openslr.org/12
+(`dev-clean.tar.gz`, `test-clean.tar.gz`) et les extraire dans `..\librispeech\` (voir l'organisation
+ci-dessous). `dev-clean` est obligatoire, même si `cache\pool\` existe déjà ; `test-clean` est utilisé
+s'il est présent. Le genre de chaque voix est lu dans `SPEAKERS.TXT`.
 
 Au premier lancement de `anonymiser.py`, le pool de voix est pré-calculé (quelques minutes sur GPU),
 puis relu depuis `cache\pool\`.
@@ -81,6 +84,7 @@ Organisation attendue :
 tuteure\
 ├── dataset\                              voix des patients
 ├── librispeech\LibriSpeech\dev-clean\    pool de voix (un sous-dossier par locuteur)
+├── librispeech\LibriSpeech\test-clean\   pool de voix (facultatif, recommandé)
 └── voice_anon\                           ce projet
 ```
 
@@ -104,8 +108,9 @@ N'importe quel autre corpus peut servir de pool, à condition d'avoir un sous-do
 | `parquet_vers_wav.py` | — | convertit un dataset `.parquet` (HuggingFace) en `.wav` 16 kHz, un sous-dossier par locuteur ; nécessite `pyarrow` |
 
 Règles de protection : **R1** même durée et mêmes pauses (conversion trame à trame) ·
-**R2** intonation du patient réimposée, seule la moyenne de F0 change · **R3** même volume ·
-**R4** aucun bruit dans les silences · **R5** mêmes mots (WER Whisper).
+**R2** intonation du patient réimposée, seule la moyenne de F0 change (d'au moins 25 Hz) ·
+**R3** même volume (global et courbe trame par trame) · **R4** silences au même niveau que l'original (ni bruit ajouté, ni pauses
+allongées) · **R5** mêmes mots (WER Whisper).
 
 ## Limites connues
 
